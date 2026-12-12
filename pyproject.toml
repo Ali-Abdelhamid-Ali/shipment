@@ -1,0 +1,50 @@
+[project]
+name = "shipment"
+version = "0.1.0"
+description = "A modular monolith API built with FastAPI"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.14,<2",
+    "asyncpg>=0.30,<1",
+    "fastapi>=0.115,<1",
+    "pydantic-settings>=2.7,<3",
+    "sentry-sdk[fastapi]>=2.19,<3",
+    "sqlalchemy[asyncio]>=2.0.36,<3",
+    "structlog>=24.4,<26",
+    "uvicorn[standard]>=0.34,<1",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.25,<2",
+    "pip-audit>=2.7,<3",
+    "pre-commit>=4.0,<5",
+    "pytest>=9.0.3,<10",
+    "pytest-asyncio>=1.0,<2",
+    "httpx>=0.28,<1",
+    "testcontainers[postgres]>=4.9,<5",
+    "tach>=0.28,<1",
+    "ruff>=0.17,<1",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["src", "tests"]
