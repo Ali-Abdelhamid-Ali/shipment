@@ -5,6 +5,7 @@ import sentry_sdk
 import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from scalar_fastapi import add_scalar_reference
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -43,22 +44,23 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(title="Shipment API", lifespan=lifespan)
+app = FastAPI(title="Shipment API", lifespan=lifespan, docs_url=None, redoc_url=None)
+add_scalar_reference(app, route="/docs")
 app.add_middleware(RequestIdMiddleware)
 app.include_router(users_router, prefix="/api/v1")
 app.include_router(shipments_router, prefix="/api/v1")
 
 
-@app.get("/healthz", include_in_schema=False)
+@app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/readyz", include_in_schema=False)
+@app.get("/readyz")
 async def readyz(request: Request) -> JSONResponse:
     try:
         async with request.app.state.engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
-    except SQLAlchemyError:
-        return JSONResponse(status_code=503, content={"status": "not_ready"})
+    except (SQLAlchemyError, OSError):
+        return JSONResponse(status_code=500, content={"status": "not_ready"})
     return JSONResponse(content={"status": "ready"})

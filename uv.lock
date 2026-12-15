@@ -1374,6 +1374,20 @@ wheels = [
 ]
 
 [[package]]
+name = "scalar-fastapi"
+version = "1.14.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "fastapi" },
+    { name = "pydantic" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/26/d0/b978b85cdbea0b54a9f3de974aa448f8989239c652c41d99617125c9e058/scalar_fastapi-1.14.0.tar.gz", hash = "sha256:10b7fa3931f4f0a1127e30f59d0c0f916b73ede3e71d350f9aa27bd5c4c9f9b6", size = 12936, upload-time = "2026-12-10T12:50:16.241Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/df/8b/8f590dd5e8634a419ef198d800b5be93aeaa417e460d3b3ba3303c499d72/scalar_fastapi-1.14.0-py3-none-any.whl", hash = "sha256:79ea382ce11a089cc338dfeb82ca55a24375ea823ae2a3b6f4e208029ab6865d", size = 9329, upload-time = "2026-12-10T12:50:15.023Z" },
+]
+
+[[package]]
 name = "sentry-sdk"
 version = "2.78.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1394,12 +1408,13 @@ fastapi = [
 [[package]]
 name = "shipment"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "alembic" },
     { name = "asyncpg" },
     { name = "fastapi" },
     { name = "pydantic-settings" },
+    { name = "scalar-fastapi" },
     { name = "sentry-sdk", extra = ["fastapi"] },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "structlog" },
@@ -1424,6 +1439,7 @@ requires-dist = [
     { name = "asyncpg", specifier = ">=0.30,<1" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "pydantic-settings", specifier = ">=2.7,<3" },
+    { name = "scalar-fastapi", specifier = ">=1.0,<2" },
     { name = "sentry-sdk", extras = ["fastapi"], specifier = ">=2.19,<3" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.36,<3" },
     { name = "structlog", specifier = ">=24.4,<26" },

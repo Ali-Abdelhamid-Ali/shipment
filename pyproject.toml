@@ -8,14 +8,13 @@ dependencies = [
     "asyncpg>=0.30,<1",
     "fastapi>=0.115,<1",
     "pydantic-settings>=2.7,<3",
+    "scalar-fastapi>=1.0,<2",
     "sentry-sdk[fastapi]>=2.19,<3",
     "sqlalchemy[asyncio]>=2.0.36,<3",
     "structlog>=24.4,<26",
     "uvicorn[standard]>=0.34,<1",
 ]
 
-[tool.uv]
-package = false
 
 [dependency-groups]
 dev = [
@@ -47,3 +46,14 @@ asyncio_default_fixture_loop_scope = "function"
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
 include = ["src", "tests"]
+
+[tool.fastapi]
+entrypoint = "app.main:app"
+
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/app"]

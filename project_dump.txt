@@ -1,0 +1,1451 @@
+﻿=== FILES ===
+.dockerignore
+AGENTS.md
+src/app/__init__.py
+src/app/main.py
+src/app/shared/__init__.py
+src/app/shared/celery_app.py
+src/app/shared/events.py
+src/app/shared/redis.py
+src/app/shipments/__init__.py
+src/app/shipments/repo.py
+src/app/shipments/router.py
+src/app/shipments/schemas.py
+src/app/shipments/service.py
+src/app/shipments/tasks.py
+src/app/users/__init__.py
+src/app/users/repo.py
+src/app/users/router.py
+src/app/users/schemas.py
+src/app/users/service.py
+src/app/users/tasks.py
+src/app/worker.py
+src/docs/adr.md
+src/docs/modules.md
+src/docs/spec.md
+tests/test_architecture.py
+.env.example
+.gitattributes
+.github/workflows/ci.yml
+.gitignore
+.pre-commit-config.yaml
+Dockerfile
+LICENSE
+README.md
+alembic.ini
+compose.yaml
+migrations/env.py
+migrations/script.py.mako
+migrations/versions/0001_module_schemas.py
+pyproject.toml
+src/app/shared/config.py
+src/app/shared/db.py
+src/app/shared/logging.py
+src/app/shipments/api.py
+src/app/shipments/models.py
+src/app/users/api.py
+src/app/users/models.py
+tach.toml
+tests/test_health.py
+
+===== .dockerignore =====
+
+===== AGENTS.md =====
+
+===== src/app/__init__.py =====
+
+===== src/app/main.py =====
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+import sentry_sdk
+import structlog
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from scalar_fastapi import add_scalar_reference
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from app.shared.config import get_settings
+from app.shared.logging import configure_logging
+from app.shipments.api import router as shipments_router
+from app.users.api import router as users_router
+
+
+class RequestIdMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        request_id = request.headers.get("X-Request-ID", "").strip() or str(uuid4())
+        structlog.contextvars.clear_contextvars()
+        structlog.contextvars.bind_contextvars(request_id=request_id)
+        try:
+            response = await call_next(request)
+        finally:
+            structlog.contextvars.clear_contextvars()
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    if settings.sentry_dsn:
+        sentry_sdk.init(dsn=settings.sentry_dsn, send_default_pii=False)
+
+    engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+    app.state.engine = engine
+    app.state.session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    yield
+    await engine.dispose()
+
+
+app = FastAPI(title="Shipment API", lifespan=lifespan, docs_url=None, redoc_url=None)
+add_scalar_reference(app, route="/docs")
+app.add_middleware(RequestIdMiddleware)
+app.include_router(users_router, prefix="/api/v1")
+app.include_router(shipments_router, prefix="/api/v1")
+
+
+@app.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/readyz")
+async def readyz(request: Request) -> JSONResponse:
+    try:
+        async with request.app.state.engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+    except (SQLAlchemyError, OSError):
+        return JSONResponse(status_code=500, content={"status": "not_ready"})
+    return JSONResponse(content={"status": "ready"})
+
+
+===== src/app/shared/__init__.py =====
+
+===== src/app/shared/celery_app.py =====
+
+===== src/app/shared/events.py =====
+
+===== src/app/shared/redis.py =====
+
+===== src/app/shipments/__init__.py =====
+
+===== src/app/shipments/repo.py =====
+
+===== src/app/shipments/router.py =====
+
+===== src/app/shipments/schemas.py =====
+
+===== src/app/shipments/service.py =====
+
+===== src/app/shipments/tasks.py =====
+
+===== src/app/users/__init__.py =====
+
+===== src/app/users/repo.py =====
+
+===== src/app/users/router.py =====
+
+===== src/app/users/schemas.py =====
+
+===== src/app/users/service.py =====
+
+===== src/app/users/tasks.py =====
+
+===== src/app/worker.py =====
+
+===== src/docs/adr.md =====
+
+===== src/docs/modules.md =====
+
+===== src/docs/spec.md =====
+
+===== tests/test_architecture.py =====
+import ast
+import asyncio
+import re
+import tomllib
+from collections import defaultdict
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+from testcontainers.community.postgres import PostgresContainer
+
+from app.shared.config import Settings, get_settings
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+APP = SRC / "app"
+
+TACH = tomllib.loads((ROOT / "tach.toml").read_text(encoding="utf-8"))
+EDGES = {
+    m["path"]: {d if isinstance(d, str) else d["path"] for d in m.get("depends_on", [])}
+    for m in TACH["modules"]
+}
+SHARED = "app.shared"
+DOMAIN = sorted(set(EDGES) - {SHARED})
+SCHEMAS = {m.rsplit(".", 1)[-1] for m in DOMAIN}
+
+# (file, module, submodule) allowed to bypass api-only imports. Each needs an ADR.
+EXCEPTIONS = {
+    ("migrations/env.py", "app.users", "models"),
+    ("migrations/env.py", "app.shipments", "models"),
+}
+MAX_IMPORTED_NAMES_PER_EDGE = 15
+
+
+def py_files(*dirs):
+    return sorted(
+        p for d in dirs for p in d.rglob("*.py") if ".venv" not in p.parts
+    )
+
+
+APP_FILES = py_files(APP)
+ALL_FILES = py_files(APP, ROOT / "tests", ROOT / "migrations")
+
+
+def rel(path):
+    return path.relative_to(ROOT).as_posix()
+
+
+def dotted(path):
+    return ".".join(path.relative_to(SRC).with_suffix("").parts)
+
+
+def owner(name):
+    return next((m for m in EDGES if name == m or name.startswith(m + ".")), None)
+
+
+def file_module(path):
+    return owner(dotted(path)) if path.is_relative_to(APP) else None
+
+
+def imports(path):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield alias.name, node.lineno
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            yield node.module, node.lineno
+            for alias in node.names:
+                yield f"{node.module}.{alias.name}", node.lineno
+
+
+def cross_imports():
+    found = []
+    for path in ALL_FILES:
+        src = file_module(path)
+        for name, line in imports(path):
+            tgt = owner(name)
+            if tgt is None or tgt == src or tgt == SHARED:
+                continue
+            sub = name[len(tgt) + 1 :].split(".")[0]
+            if sub:
+                found.append((path, line, src, tgt, sub, name))
+    return found
+
+
+CROSS = cross_imports()
+
+
+def test_cross_module_imports_use_api_only():
+    bad = [
+        f"{rel(p)}:{line} imports {name}"
+        for p, line, _src, tgt, sub, name in CROSS
+        if sub != "api" and (rel(p), tgt, sub) not in EXCEPTIONS
+    ]
+    assert not bad, "\n".join(bad)
+
+
+def test_imports_match_declared_dependencies():
+    bad = [
+        f"{rel(p)}:{line} {src} -> {tgt} is not in depends_on"
+        for p, line, src, tgt, _sub, _name in CROSS
+        if src and tgt not in EDGES[src]
+    ]
+    assert not bad, "\n".join(bad)
+
+
+def test_modules_do_not_import_main():
+    bad = [
+        f"{rel(p)}:{line}"
+        for p in APP_FILES
+        if file_module(p)
+        for name, line in imports(p)
+        if name.split(".")[:2] in (["app", "main"], ["app", "worker"])
+    ]
+    assert not bad, "\n".join(bad)
+
+
+def test_no_circular_dependencies():
+    graph = {m: set() for m in EDGES}
+    for p in APP_FILES:
+        src = file_module(p)
+        for name, _ in imports(p) if src else []:
+            tgt = owner(name)
+            if tgt and tgt != src:
+                graph[src].add(tgt)
+    state = {}
+
+    def visit(node, stack):
+        if state.get(node) == 1:
+            raise AssertionError(" -> ".join([*stack, node]))
+        if state.get(node) == 2:
+            return
+        state[node] = 1
+        for nxt in graph[node]:
+            visit(nxt, [*stack, node])
+        state[node] = 2
+
+    for m in graph:
+        visit(m, [])
+
+
+def test_coupling_budget():
+    names = defaultdict(set)
+    for _p, _line, src, tgt, _sub, name in CROSS:
+        if src:
+            names[(src, tgt)].add(name)
+    over = {f"{s} -> {t}": len(v) for (s, t), v in names.items() if len(v) > MAX_IMPORTED_NAMES_PER_EDGE}
+    assert not over, over
+
+
+def test_app_contains_only_declared_modules():
+    declared = {m.rsplit(".", 1)[-1] for m in EDGES}
+    extra = [
+        p.name
+        for p in APP.iterdir()
+        if p.name not in {"__init__.py", "main.py", "worker.py", "__pycache__"}
+    ]
+    assert not extra, extra
+
+
+def test_no_grab_bag_modules():
+    bad = [rel(p) for p in APP.rglob("*") if p.stem in {"utils", "common", "helpers", "misc"}]
+    assert not bad, bad
+
+
+@pytest.mark.parametrize("module", DOMAIN)
+def test_module_layout(module):
+    d = APP / module.rsplit(".", 1)[-1]
+    assert (d / "api.py").is_file()
+    init = ast.parse((d / "__init__.py").read_text(encoding="utf-8"))
+    assert all(isinstance(n, ast.Expr) for n in init.body), "__init__.py must not export anything"
+
+
+@pytest.mark.parametrize("module", DOMAIN)
+def test_api_does_not_import_orm(module):
+    api = APP / module.rsplit(".", 1)[-1] / "api.py"
+    bad = [
+        name
+        for name, _ in imports(api)
+        if name == f"{module}.models"
+        or name.startswith(f"{module}.models.")
+        or name.startswith("sqlalchemy.orm")
+    ]
+    assert not bad, bad
+
+
+def test_modules_do_not_create_engines_or_sessions():
+    pattern = re.compile(r"create_async_engine|async_sessionmaker|AsyncSession\(")
+    bad = [
+        rel(p)
+        for p in APP_FILES
+        if file_module(p) in DOMAIN and pattern.search(p.read_text(encoding="utf-8"))
+    ]
+    assert not bad, bad
+
+
+def test_no_other_module_schema_in_strings():
+    bad = []
+    for p in APP_FILES:
+        mod = file_module(p)
+        if mod not in DOMAIN:
+            continue
+        others = SCHEMAS - {mod.rsplit(".", 1)[-1]}
+        for node in ast.walk(ast.parse(p.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            if node.value.startswith("app."):
+                continue
+            bad += [
+                f"{rel(p)}:{node.lineno} references {o}.*"
+                for o in others
+                if re.search(rf"(?<![\w.]){o}\.\w", node.value)
+            ]
+    assert not bad, "\n".join(bad)
+
+
+def test_environment_read_only_in_config():
+    allowed = APP / "shared" / "config.py"
+    bad = [
+        rel(p)
+        for p in APP_FILES
+        if p != allowed and re.search(r"os\.(environ|getenv)", p.read_text(encoding="utf-8"))
+    ]
+    assert not bad, bad
+
+
+def test_database_url_is_required():
+    assert Settings.model_fields["database_url"].is_required()
+
+
+def test_exceptions_have_an_adr():
+    assert not EXCEPTIONS or any((ROOT / "docs" / "adr").glob("*.md"))
+
+
+@pytest.mark.parametrize("path", py_files(ROOT / "migrations" / "versions"), ids=lambda p: p.name)
+def test_migration_has_real_downgrade(path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "downgrade")
+    real = [
+        s
+        for s in fn.body
+        if not isinstance(s, ast.Pass)
+        and not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))
+    ]
+    assert real
+
+
+reset_settings = getattr(get_settings, "cache_clear", lambda: None)
+
+
+def alembic_config():
+    cfg = Config(str(ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(ROOT / "migrations"))
+    return cfg
+
+
+@pytest.fixture(scope="module")
+def db_url():
+    with PostgresContainer("postgres:17-alpine") as pg, pytest.MonkeyPatch.context() as mp:
+        url = pg.get_connection_url().replace("+psycopg2", "+asyncpg")
+        mp.setenv("DATABASE_URL", url)
+        reset_settings()
+        command.upgrade(alembic_config(), "head")
+        yield url
+        reset_settings()
+
+
+def query(url, sql):
+    async def run():
+        engine = create_async_engine(url)
+        try:
+            async with engine.connect() as conn:
+                return (await conn.execute(text(sql))).all()
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(run())
+
+
+def test_migrations_leave_no_drift(db_url):
+    command.check(alembic_config())
+
+
+def test_no_foreign_keys_across_schemas(db_url):
+    rows = query(
+        db_url,
+        """
+        SELECT tc.table_schema, tc.table_name, ccu.table_schema, ccu.table_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.constraint_column_usage ccu
+          ON ccu.constraint_name = tc.constraint_name
+         AND ccu.constraint_schema = tc.constraint_schema
+        WHERE tc.constraint_type = 'FOREIGN KEY'
+          AND tc.table_schema <> ccu.table_schema
+        """,
+    )
+    assert not rows, rows
+
+
+def test_tables_belong_to_module_schemas(db_url):
+    rows = query(
+        db_url,
+        """
+        SELECT table_schema, table_name FROM information_schema.tables
+        WHERE table_type = 'BASE TABLE'
+          AND table_schema NOT IN ('pg_catalog', 'information_schema')
+        """,
+    )
+    bad = [r for r in rows if r[0] not in SCHEMAS and tuple(r) != ("public", "alembic_version")]
+    assert not bad, bad
+
+
+def test_module_schemas_exist(db_url):
+    rows = query(db_url, "SELECT schema_name FROM information_schema.schemata")
+    assert SCHEMAS <= {r[0] for r in rows}
+
+===== .env.example =====
+DATABASE_URL=postgresql+asyncpg://shipment:shipment@localhost:5432/shipment
+SENTRY_DSN=
+LOG_LEVEL=INFO
+
+
+===== .gitattributes =====
+# Auto detect text files and perform LF normalization
+* text=auto
+
+
+===== .github/workflows/ci.yml =====
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked --all-groups
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run basedpyright
+      - run: uv run tach check
+      - run: uv run pytest
+      - run: uv run pip-audit
+
+
+===== .gitignore =====
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller
+#  Usually these files are written by a python script from a template
+#  before PyInstaller builds the exe, so as to inject date/other infos into it.
+*.manifest
+*.spec
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+cover/
+
+# Translations
+*.mo
+*.pot
+
+# Django stuff:
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+
+# Flask stuff:
+instance/
+.webassets-cache
+
+# Scrapy stuff:
+.scrapy
+
+# Sphinx documentation
+docs/_build/
+
+# PyBuilder
+.pybuilder/
+target/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# IPython
+profile_default/
+ipython_config.py
+
+# pyenv
+#   For a library or package, you might want to ignore these files since the code is
+#   intended to run in multiple environments; otherwise, check them in:
+# .python-version
+
+# pipenv
+#   According to pypa/pipenv#598, it is recommended to include Pipfile.lock in version control.
+#   However, in case of collaboration, if having platform-specific dependencies or dependencies
+#   having no cross-platform support, pipenv may install dependencies that don't work, or not
+#   install all needed dependencies.
+#Pipfile.lock
+
+# UV
+#   Similar to Pipfile.lock, it is generally recommended to include uv.lock in version control.
+#   This is especially recommended for binary packages to ensure reproducibility, and is more
+#   commonly ignored for libraries.
+#uv.lock
+
+# poetry
+#   Similar to Pipfile.lock, it is generally recommended to include poetry.lock in version control.
+#   This is especially recommended for binary packages to ensure reproducibility, and is more
+#   commonly ignored for libraries.
+#   https://python-poetry.org/docs/basic-usage/#commit-your-poetrylock-file-to-version-control
+#poetry.lock
+
+# pdm
+#   Similar to Pipfile.lock, it is generally recommended to include pdm.lock in version control.
+#pdm.lock
+#   pdm stores project-wide configurations in .pdm.toml, but it is recommended to not include it
+#   in version control.
+#   https://pdm.fming.dev/latest/usage/project/#working-with-version-control
+.pdm.toml
+.pdm-python
+.pdm-build/
+
+# PEP 582; used by e.g. github.com/David-OConnor/pyflow and github.com/pdm-project/pdm
+__pypackages__/
+
+# Celery stuff
+celerybeat-schedule
+celerybeat.pid
+
+# SageMath parsed files
+*.sage.py
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Spyder project settings
+.spyderproject
+.spyproject
+
+# Rope project settings
+.ropeproject
+
+# mkdocs documentation
+/site
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Pyre type checker
+.pyre/
+
+# pytype static type analyzer
+.pytype/
+
+# Cython debug symbols
+cython_debug/
+
+# PyCharm
+#  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
+#  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
+#  and can be added to the global gitignore or merged into this file.  For a more nuclear
+#  option (not recommended) you can uncomment the following to ignore the entire idea folder.
+#.idea/
+
+# Ruff stuff:
+.ruff_cache/
+
+# PyPI configuration file
+.pypirc
+
+# Cursor  
+#  Cursor is an AI-powered code editor.`.cursorignore` specifies files/directories to 
+#  exclude from AI features like autocomplete and code analysis. Recommended for sensitive data
+#  refer to https://docs.cursor.com/context/ignore-files
+.cursorignore
+.cursorindexingignore
+
+===== .pre-commit-config.yaml =====
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check .
+        language: system
+        pass_filenames: false
+      - id: ruff-format
+        name: ruff format check
+        entry: uv run ruff format --check .
+        language: system
+        pass_filenames: false
+      - id: basedpyright
+        name: basedpyright
+        entry: uv run basedpyright
+        language: system
+        pass_filenames: false
+      - id: tach
+        name: tach check
+        entry: uv run tach check
+        language: system
+        pass_filenames: false
+      - id: pytest
+        name: pytest
+        entry: uv run pytest
+        language: system
+        pass_filenames: false
+
+
+===== Dockerfile =====
+FROM python:3.12-slim AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /uvx /bin/
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+COPY pyproject.toml uv.lock ./
+RUN uv sync --no-dev --no-install-project --frozen
+COPY src ./src
+COPY migrations ./migrations
+COPY alembic.ini ./
+RUN uv sync --no-dev --frozen
+
+FROM python:3.12-slim AS runtime
+WORKDIR /app
+ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN groupadd --system app && useradd --system --gid app --create-home app
+COPY --from=builder --chown=app:app /app/.venv /app/.venv
+COPY --from=builder --chown=app:app /app/src /app/src
+COPY --from=builder --chown=app:app /app/migrations /app/migrations
+COPY --from=builder --chown=app:app /app/alembic.ini /app/alembic.ini
+USER app
+EXPOSE 8000
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+
+===== LICENSE =====
+Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+
+===== README.md =====
+# Shipment API
+
+A FastAPI modular-monolith starter. Domain packages live under `src/app`; each module owns its
+models and exposes cross-module contracts through `api.py`. `tach check` enforces declared module
+dependencies and public interfaces.
+
+## Run locally
+
+Install [uv](https://docs.astral.sh/uv/), then:
+
+```powershell
+Copy-Item .env.example .env
+uv sync --all-groups
+docker compose up -d db
+uv run alembic upgrade head
+uv run uvicorn main:app --app-dir src --reload
+```
+
+The API listens on `http://localhost:8000`; liveness and database readiness are at `/healthz` and
+`/readyz`. Do not commit `.env`; use a managed secret store for deployed environments.
+
+## Module rules
+
+- Modules are business domains (`users`, `shipments`), not technical layers.
+- Import another module only through its `api.py`; never share SQLAlchemy models.
+- Keep dependencies one-way and declare each allowed dependency in `tach.toml`.
+- Each domain owns its PostgreSQL schema. Cross-module references store IDs, not foreign keys.
+- Keep `shared` limited to infrastructure with no domain knowledge.
+
+Run the local quality gates with `uv run ruff check .`, `uv run ruff format --check .`,
+`uv run basedpyright`, `uv run tach check`, `uv run pytest`, and `uv run pip-audit`.
+Install the matching pre-commit checks with `uv run pre-commit install`.
+
+## Production notes
+
+The image uses multiple stages and runs as a non-root user. Run migrations as a release step before
+deploying the new application version. Configure `DATABASE_URL`, `SENTRY_DSN`, and `LOG_LEVEL` via
+the deployment platform or secret manager. Add OpenTelemetry when distributed tracing is needed,
+and configure database backups, staging promotion, and alerting in the hosting platform.
+
+
+===== alembic.ini =====
+[alembic]
+script_location = migrations
+prepend_sys_path = src
+sqlalchemy.url = postgresql+asyncpg://unused:unused@localhost/unused
+
+[loggers]
+keys = root,sqlalchemy,alembic
+
+[handlers]
+keys = console
+
+[formatters]
+keys = generic
+
+[logger_root]
+level = WARN
+handlers = console
+qualname =
+
+[logger_sqlalchemy]
+level = WARN
+handlers =
+qualname = sqlalchemy.engine
+
+[logger_alembic]
+level = INFO
+handlers =
+qualname = alembic
+
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+level = NOTSET
+formatter = generic
+
+[formatter_generic]
+format = %(levelname)-5.5s [%(name)s] %(message)s
+datefmt = %H:%M:%S
+
+
+===== compose.yaml =====
+services:
+  db:
+    image: postgres:17-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: shipment
+      POSTGRES_USER: shipment
+      POSTGRES_PASSWORD: shipment
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shipment -d shipment"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://shipment:shipment@db:5432/shipment
+      LOG_LEVEL: INFO
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+volumes:
+  postgres_data:
+
+
+===== migrations/env.py =====
+import asyncio
+from logging.config import fileConfig
+
+from alembic import context
+from sqlalchemy import pool
+from sqlalchemy.ext.asyncio import async_engine_from_config
+
+from app.shared.config import get_settings
+from app.shipments.models import Base as ShipmentsBase
+from app.users.models import Base as UsersBase
+
+config = context.config
+config.set_main_option("sqlalchemy.url", get_settings().database_url.replace("%", "%%"))
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name)
+
+target_metadata = [UsersBase.metadata, ShipmentsBase.metadata]
+
+
+def run_migrations_offline() -> None:
+    context.configure(
+        url=config.get_main_option("sqlalchemy.url"),
+        target_metadata=target_metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+        include_schemas=True,
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def do_run_migrations(connection) -> None:
+    context.configure(connection=connection, target_metadata=target_metadata, include_schemas=True)
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+async def run_migrations_online() -> None:
+    connectable = async_engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+    async with connectable.connect() as connection:
+        await connection.run_sync(do_run_migrations)
+    await connectable.dispose()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    asyncio.run(run_migrations_online())
+
+
+===== migrations/script.py.mako =====
+"""${message}
+
+Revision ID: ${up_revision}
+Revises: ${down_revision | comma,n}
+Create Date: ${create_date}
+"""
+from alembic import op
+import sqlalchemy as sa
+${imports if imports else ""}
+
+revision = ${repr(up_revision)}
+down_revision = ${repr(down_revision)}
+branch_labels = ${repr(branch_labels)}
+depends_on = ${repr(depends_on)}
+
+
+def upgrade() -> None:
+    ${upgrades if upgrades else "pass"}
+
+
+def downgrade() -> None:
+    ${downgrades if downgrades else "pass"}
+
+
+===== migrations/versions/0001_module_schemas.py =====
+"""Create the schemas owned by each domain module."""
+
+from alembic import op
+
+revision = "0001_module_schemas"
+down_revision = None
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.execute("CREATE SCHEMA IF NOT EXISTS users")
+    op.execute("CREATE SCHEMA IF NOT EXISTS shipments")
+
+
+def downgrade() -> None:
+    op.execute("DROP SCHEMA IF EXISTS shipments CASCADE")
+    op.execute("DROP SCHEMA IF EXISTS users CASCADE")
+
+
+===== pyproject.toml =====
+[project]
+name = "shipment"
+version = "0.1.0"
+description = "A modular monolith API built with FastAPI"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.14,<2",
+    "asyncpg>=0.30,<1",
+    "fastapi>=0.115,<1",
+    "pydantic-settings>=2.7,<3",
+    "scalar-fastapi>=1.0,<2",
+    "sentry-sdk[fastapi]>=2.19,<3",
+    "sqlalchemy[asyncio]>=2.0.36,<3",
+    "structlog>=24.4,<26",
+    "uvicorn[standard]>=0.34,<1",
+]
+
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.25,<2",
+    "pip-audit>=2.7,<3",
+    "pre-commit>=4.0,<5",
+    "pytest>=9.0.3,<10",
+    "pytest-asyncio>=1.0,<2",
+    "httpx>=0.28,<1",
+    "testcontainers[postgres]>=4.9,<5",
+    "tach>=0.28,<1",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["src", "tests"]
+
+[tool.fastapi]
+entrypoint = "app.main:app"
+
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/app"]
+
+===== src/app/shared/config.py =====
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    database_url: str = Field(min_length=1)
+    sentry_dsn: str | None = None
+    log_level: str = "INFO"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+===== src/app/shared/db.py =====
+from collections.abc import AsyncIterator
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import Request
+
+
+async def get_db(request: Request) -> AsyncIterator[AsyncSession]:
+    async with request.app.state.session_factory() as session:
+        yield session
+
+
+===== src/app/shared/logging.py =====
+import logging
+
+import structlog
+
+
+def configure_logging(level: str) -> None:
+    logging.basicConfig(level=level.upper(), format="%(message)s")
+    structlog.configure(
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            structlog.processors.JSONRenderer(),
+        ],
+        logger_factory=structlog.PrintLoggerFactory(),
+    )
+
+
+===== src/app/shipments/api.py =====
+from enum import StrEnum
+from uuid import UUID
+
+from fastapi import APIRouter
+from pydantic import BaseModel
+
+
+class ShipmentStatus(StrEnum):
+    PENDING = "pending"
+    IN_TRANSIT = "in_transit"
+    DELIVERED = "delivered"
+
+
+class ShipmentSummary(BaseModel):
+    id: UUID
+    owner_id: UUID
+    status: ShipmentStatus
+
+
+router = APIRouter(prefix="/shipments", tags=["shipments"])
+
+
+===== src/app/shipments/models.py =====
+from sqlalchemy import MetaData
+from sqlalchemy.orm import DeclarativeBase
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(schema="shipments")
+
+
+===== src/app/users/api.py =====
+from fastapi import APIRouter
+from pydantic import BaseModel
+
+
+class UserSummary(BaseModel):
+    id: str
+    display_name: str
+
+
+router = APIRouter(prefix="/users", tags=["users"])
+
+
+===== src/app/users/models.py =====
+from sqlalchemy import MetaData
+from sqlalchemy.orm import DeclarativeBase
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(schema="users")
+
+
+===== tach.toml =====
+source_roots = ["src"]
+exclude = ["tests", ".venv"]
+forbid_circular_dependencies = true
+root_module = "dependenciesonly"
+
+[[modules]]
+path = "app.shared"
+depends_on = []
+
+[[modules]]
+path = "app.users"
+depends_on = ["app.shared"]
+
+[[modules]]
+path = "app.shipments"
+depends_on = ["app.shared"]
+
+[[interfaces]]
+expose = ["api"]
+from = ["app.users", "app.shipments"]
+
+===== tests/test_health.py =====
+import httpx
+import pytest
+from docker.errors import DockerException
+from testcontainers.community.postgres import PostgresContainer
+
+from app.main import app
+from app.shared.config import get_settings
+
+
+def test_health_endpoints_are_in_openapi() -> None:
+    paths = app.openapi()["paths"]
+
+    assert "/healthz" in paths
+    assert "/readyz" in paths
+
+
+@pytest.mark.asyncio
+async def test_healthz_returns_request_id(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql+asyncpg://shipment:shipment@localhost:5432/shipment"
+    )
+    get_settings.cache_clear()
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.get("/healthz", headers={"X-Request-ID": "test-request"})
+    finally:
+        get_settings.cache_clear()
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert response.headers["X-Request-ID"] == "test-request"
+
+
+@pytest.mark.asyncio
+async def test_scalar_is_the_default_docs_ui() -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/docs")
+
+    assert response.status_code == 200
+    assert "Scalar" in response.text
+
+
+@pytest.fixture(scope="session")
+def postgres_url():
+    try:
+        container = PostgresContainer("postgres:17-alpine")
+        container.start()
+    except DockerException as error:
+        pytest.skip(f"Docker is unavailable: {error}")
+
+    try:
+        yield container.get_connection_url().replace("+psycopg2", "+asyncpg")
+    finally:
+        container.stop()
+
+
+@pytest.mark.asyncio
+async def test_readyz_checks_postgres(monkeypatch, postgres_url) -> None:
+    monkeypatch.setenv("DATABASE_URL", postgres_url)
+    get_settings.cache_clear()
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.get("/readyz")
+    finally:
+        get_settings.cache_clear()
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+

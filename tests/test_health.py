@@ -3,8 +3,15 @@ import pytest
 from docker.errors import DockerException
 from testcontainers.community.postgres import PostgresContainer
 
+from app.main import app
 from app.shared.config import get_settings
-from main import app
+
+
+def test_health_endpoints_are_in_openapi() -> None:
+    paths = app.openapi()["paths"]
+
+    assert "/healthz" in paths
+    assert "/readyz" in paths
 
 
 @pytest.mark.asyncio
@@ -25,6 +32,17 @@ async def test_healthz_returns_request_id(monkeypatch) -> None:
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
     assert response.headers["X-Request-ID"] == "test-request"
+
+
+@pytest.mark.asyncio
+async def test_scalar_is_the_default_docs_ui() -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/docs")
+
+    assert response.status_code == 200
+    assert "Scalar" in response.text
 
 
 @pytest.fixture(scope="session")

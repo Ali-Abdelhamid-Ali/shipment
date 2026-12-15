@@ -1,5 +1,11 @@
 source_roots = ["src"]
-exclude = ["tests", ".venv", "migrations"]
+exclude = ["tests", ".venv"]
+forbid_circular_dependencies = true
+root_module = "dependenciesonly"
+
+[[modules]]
+path = "<root>"
+depends_on = ["app.shared", "app.shipments", "app.users"]
 
 [[modules]]
 path = "app.shared"
@@ -14,5 +20,5 @@ path = "app.shipments"
 depends_on = ["app.shared"]
 
 [[interfaces]]
-expose = ["api"]
+expose = ["api", "api.router"]
 from = ["app.users", "app.shipments"]
